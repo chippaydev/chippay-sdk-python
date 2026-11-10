@@ -2,6 +2,8 @@
 
 import requests
 import json
+import csv
+import os
 import hmac
 import hashlib
 import base64
@@ -29,6 +31,76 @@ def httpPost(url,params):
         return json.dumps(respBody)
     else:
         return resp.text
+
+# POST params as JSON; a text/csv response is streamed into filePath + '.part' and verified by verifyCsvFile,
+# any other response is read as a JSON error. Read timeout 660s is the longest wait without data (a CSV export ends within 600 seconds).
+# returns {'status': http status, 'csv': bool, 'jsonBody': JSON error or None, 'complete': bool, 'rowCount': data rows,
+#          'endCount': n of #END or None, 'message': reason when incomplete,
+#          'filePath': filePath when complete, else the .part file (None when not CSV)}
+def httpPostCsvToFile(url,params,filePath):
+
+    headers = {}
+    headers['Content-Type'] = 'application/json'
+    result = {'status': 0, 'csv': False, 'jsonBody': None, 'complete': False,
+              'rowCount': 0, 'endCount': None, 'message': None, 'filePath': None}
+    with requests.post(url, data=json.dumps(params),headers=headers,timeout=(10, 660),stream=True) as resp:
+        result['status'] = resp.status_code
+        result['csv'] = 'text/csv' in resp.headers.get('Content-Type', '')
+        if not result['csv']:
+            # errors before streaming starts are small JSON
+            result['jsonBody'] = resp.text
+            result['message'] = 'not a CSV response'
+            return result
+
+        partFile = filePath + '.part'
+        transferError = None
+        with open(partFile, 'wb') as f:
+            try:
+                for chunk in resp.iter_content(chunk_size=8192):
+                    f.write(chunk)
+            except requests.exceptions.RequestException as e:
+                # the server drops the connection after #ERROR or on failure; keep what was received
+                transferError = repr(e)
+
+    result.update(verifyCsvFile(partFile))
+    if transferError is not None:
+        result['complete'] = False
+        result['message'] = 'transfer broken: ' + transferError + ('' if result['message'] is None else '; ' + result['message'])
+    if result['complete']:
+        os.replace(partFile, filePath)
+        result['filePath'] = filePath
+    else:
+        result['filePath'] = partFile
+    return result
+
+# reads the CSV file row by row (csv.reader, a line break inside a quoted field does not end a row);
+# complete means the last row is "#END,n" and n equals the data rows
+# returns {'complete': bool, 'rowCount': data rows, 'endCount': n or None, 'message': reason or None}
+def verifyCsvFile(file):
+    rows = 0
+    lastRow = None
+    with open(file, 'r', encoding='utf-8-sig', newline='') as f:
+        for row in csv.reader(f):
+            if not row:
+                continue #blank line
+            rows += 1
+            lastRow = row
+
+    first = lastRow[0] if lastRow else ''
+    if first == '#END':
+        # data rows = all rows - header - #END
+        dataRows = rows - 2
+        endText = lastRow[1].strip() if len(lastRow) > 1 else ''
+        if not endText.isdigit():
+            return {'complete': False, 'rowCount': dataRows, 'endCount': None, 'message': 'invalid #END line: ' + ','.join(lastRow)}
+        endCount = int(endText)
+        complete = endCount == dataRows
+        return {'complete': complete, 'rowCount': dataRows, 'endCount': endCount,
+                'message': None if complete else '#END count %d does not match data rows %d' % (endCount, dataRows)}
+    # data rows = all rows - header - (#ERROR line if any)
+    isError = first.startswith('#ERROR')
+    return {'complete': False, 'rowCount': max(0, rows - 1 - (1 if isError else 0)), 'endCount': None,
+            'message': ','.join(lastRow) if isError else 'no #END (export timed out after 600 seconds or connection closed)'}
 
 def removeEmptyValue(params):
     for k in list(params.keys()):
