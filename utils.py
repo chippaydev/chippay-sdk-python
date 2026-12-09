@@ -62,7 +62,12 @@ def httpPostCsvToFile(url,params,filePath):
                 # the server drops the connection after #ERROR or on failure; keep what was received
                 transferError = repr(e)
 
-    result.update(verifyCsvFile(partFile))
+    try:
+        result.update(verifyCsvFile(partFile))
+    except (UnicodeError, csv.Error) as e:
+        # truncated multi-byte char or broken CSV: report incomplete and keep the .part file
+        result['complete'] = False
+        result['message'] = 'invalid or incomplete CSV: ' + str(e)
     if transferError is not None:
         result['complete'] = False
         result['message'] = 'transfer broken: ' + transferError + ('' if result['message'] is None else '; ' + result['message'])
